@@ -1,0 +1,680 @@
+---
+title: "Rent or Buy? Housing Affordability in Brooklyn and New Jersey"
+subtitle: "DATA 606 | Census-tract statistical analysis and illustrative 2027 scenarios"
+author: "Yeimi Perez"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+# Self-contained analysis. The public Census snapshot is read from GitHub.
+# No Census API key, user-specific path, or sourced R script is needed.
+required_pkgs <- c("readr", "dplyr", "ggplot2", "knitr", "scales", "plotly")
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs)) {
+  stop("Install missing R packages: ", paste(missing_pkgs, collapse = ", "))
+}
+library(readr)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(scales)
+library(plotly)
+# STEP A — Read the public ACS 2024 snapshot published to GitHub.
+# Raw content URL (NOT a GitHub HTML /tree/ or /blob/ page).
+# Internet access and a publicly accessible repository are required.
+github_csv_url <- paste0(
+  "https://raw.githubusercontent.com/yeimiperez14/Data_606/main/",
+  "Final%20Project/acs_2024_four_counties_tracts.csv"
+)
+tracts_raw <- tryCatch(
+  readr::read_csv(
+    github_csv_url,
+    col_types = readr::cols(.default = "c"),
+    show_col_types = FALSE
+  ),
+  error = function(e) stop(
+    "Unable to retrieve the public ACS 2024 snapshot from GitHub. ",
+    "Check internet access and the file URL. Original error: ",
+    conditionMessage(e), call. = FALSE
+  )
+)
+if (nrow(tracts_raw) == 0L) stop("The GitHub Census dataset is empty.")
+# Check against the known tract-level fixed snapshot: this will fail if the
+# dataset is unexpectedly edited, replaced, or truncated.
+if (nrow(tracts_raw) != 1210L) {
+  stop("Expected 1,210 census tracts; GitHub CSV currently has ",
+       nrow(tracts_raw), ". Verify the source CSV has not changed.")
+}
+
+# STEP B — Clean the ACS values and define the analysis samples.
+required <- c("state", "county", "tract", "county_name", "B25031_005E", "B25031_005M", "B19013_001E", "B25077_001E")
+missing <- setdiff(required, names(tracts_raw))
+if (length(missing)) stop("Dataset is missing expected columns: ", paste(missing, collapse = ", "))
+
+# Negative ACS numbers are special missing/suppressed value codes, not real rents.
+# Preserve original raw values and create clean numerical columns in a separate object.
+clean_numeric <- function(x) {
+  y <- suppressWarnings(as.numeric(x))
+  dplyr::if_else(is.finite(y) & y >= 0, y, NA_real_)
+}
+
+tracts <- tracts_raw |>
+  dplyr::transmute(
+    tract_id = paste0(state, county, tract),
+    county_name,
+    rent_3br = clean_numeric(B25031_005E),
+    rent_3br_moe = clean_numeric(B25031_005M),
+    median_household_income = clean_numeric(B19013_001E),
+    median_home_value = clean_numeric(B25077_001E)
+  )
+
+if (anyDuplicated(tracts$tract_id)) stop("Duplicate census tract IDs detected: check the acquisition step")
+expected <- c("Kings (Brooklyn), NY", "Essex, NJ", "Union, NJ", "Somerset, NJ")
+if (!setequal(unique(tracts$county_name), expected)) stop("Unexpected or incomplete county coverage")
+
+# Do not drop an entire tract just because home value is missing.
+# Each analysis has its own eligibility rules.
+rental_sample <- tracts |>
+  dplyr::filter(!is.na(rent_3br), rent_3br > 0)
+regression_sample <- rental_sample |>
+  dplyr::filter(!is.na(median_household_income), median_household_income > 0)
+
+if (nrow(rental_sample) == 0L) stop("No valid three-bedroom rental estimates")
+
+missingness <- tracts |>
+  dplyr::group_by(county_name) |>
+  dplyr::summarise(
+    all_tracts = dplyr::n(),
+    usable_rent = sum(!is.na(rent_3br) & rent_3br > 0),
+    missing_rent = all_tracts - usable_rent,
+    usable_income = sum(!is.na(median_household_income) & median_household_income > 0),
+    usable_home_value = sum(!is.na(median_home_value) & median_home_value > 0),
+    .groups = "drop"
+  )
+
+rent_summary <- rental_sample |>
+  dplyr::group_by(county_name) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    mean_rent = mean(rent_3br),
+    median_rent = median(rent_3br),
+    sd_rent = if (dplyr::n() > 1L) sd(rent_3br) else NA_real_,
+    q1 = unname(quantile(rent_3br, 0.25)),
+    q3 = unname(quantile(rent_3br, 0.75)),
+    min_rent = min(rent_3br),
+    max_rent = max(rent_3br),
+    .groups = "drop"
+  )
+
+county_summary <- missingness |>
+  dplyr::left_join(rent_summary, by = "county_name")
+
+
+# ===== 03_explore.R =====
+# Step 3: Exploratory data analysis (EDA).
+# Purpose: visualize distributions and relationships BEFORE choosing inference methods.
+# Built on the cleaning objects defined earlier in this setup chunk.
+
+
+plot_rent_box <- ggplot(rental_sample, aes(x = county_name, y = rent_3br)) +
+  geom_boxplot(fill = "lightsteelblue", outlier.alpha = 0.35) +
+  labs(title = "Three-bedroom median gross rent across census tracts",
+       subtitle = "2024 ACS five-year estimates (2020–2024)",
+       x = "County", y = "Tract median monthly gross rent (USD)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+plot_income_rent <- ggplot(regression_sample,
+                           aes(x = median_household_income, y = rent_3br, color = county_name)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Median household income versus three-bedroom median rent",
+       subtitle = "One point = one census tract; 2024 ACS five-year estimates",
+       x = "Tract median household income (USD/year)",
+       y = "Tract median gross rent (USD/month)", color = "County") +
+  theme_minimal()
+
+plot_rent_hist <- ggplot(rental_sample, aes(x = rent_3br)) +
+  geom_histogram(bins = 25, fill = "steelblue", color = "white") +
+  facet_wrap(~ county_name, scales = "free_y") +
+  labs(title = "Distribution of tract-level three-bedroom rents",
+       x = "Tract median monthly gross rent (USD)", y = "Number of tracts") +
+  theme_minimal()
+
+
+# ===== 04_collinearity_and_models.R =====
+# Step 4: Correlation, collinearity and tract-level regression diagnostics.
+# Uses clean ACS observations from this setup chunk.
+# Collinearity concerns relationships among EXPLANATORY variables,
+# not correlation between an explanatory variable and rent.
+
+
+model_sample <- regression_sample |>
+  filter(!is.na(median_home_value), median_home_value > 0) |>
+  mutate(county_name = factor(county_name),
+         income_10k = median_household_income / 10000,
+         home_value_100k = median_home_value / 100000)
+if (nrow(model_sample) < 20 || nlevels(droplevels(model_sample$county_name)) < 2) {
+  stop('Insufficient complete tract estimates for the expanded model')
+}
+model_sample <- droplevels(model_sample)
+
+# Sample sizes vary by purpose; never call the expanded model the full sample.
+model_sample_counts <- tracts |>
+  mutate(eligible_rent = !is.na(rent_3br) & rent_3br > 0,
+         eligible_base = eligible_rent & !is.na(median_household_income) & median_household_income > 0,
+         eligible_extended = eligible_base & !is.na(median_home_value) & median_home_value > 0) |>
+  group_by(county_name) |>
+  summarise(all_tracts = n(), rent_n = sum(eligible_rent),
+            base_model_n = sum(eligible_base), extended_model_n = sum(eligible_extended),
+            .groups='drop')
+
+# Correlation of two predictors: not a test of causation.
+predictor_cor <- cor(model_sample$median_household_income,
+                     model_sample$median_home_value, method='pearson')
+predictor_spearman <- cor(model_sample$median_household_income,
+                          model_sample$median_home_value, method='spearman')
+correlation_table <- data.frame(
+  predictors='Median household income vs. median home value',
+  pearson_r=round(predictor_cor, 3), spearman_rho=round(predictor_spearman, 3),
+  complete_tracts=nrow(model_sample)
+)
+
+# Scatterplot with linear trend to visualize correlation among predictors.
+plot_predictor_correlation <- ggplot(model_sample,
+    aes(median_household_income, median_home_value, color=county_name)) +
+  geom_point(alpha=.5, size=1.5) +
+  geom_smooth(method='lm', se=FALSE, linewidth=.8) +
+  scale_x_continuous(labels=scales::label_dollar(scale=1e-3, suffix='k')) +
+  scale_y_continuous(labels=scales::label_dollar(scale=1e-3, suffix='k')) +
+  labs(title='Predictor correlation: income and home value',
+       subtitle='Each point is one census tract; line is descriptive only',
+       x='Tract median household income', y='Tract median owner-occupied home value', color='County') +
+  theme_minimal()
+
+# Two regressions: compare an original specification to an expanded one.
+# Base model uses every tract with valid rent + income estimates.
+base_model_data <- regression_sample |>
+  mutate(county_name=factor(county_name), income_10k=median_household_income/10000)
+base_model <- lm(rent_3br ~ county_name + income_10k, data=base_model_data)
+
+# Nested comparison MUST be performed on identical observations.
+base_same_sample <- lm(rent_3br ~ county_name + income_10k, data=model_sample)
+extended_model <- lm(rent_3br ~ county_name + income_10k + home_value_100k,
+                     data=model_sample)
+
+# For each continuous predictor, auxiliary regression against ALL other
+# explanatory variables produces VIF = 1/(1-R^2).
+# County factor is adjusted for by including it in each auxiliary model.
+aux_income <- lm(income_10k ~ home_value_100k + county_name, data=model_sample)
+aux_home <- lm(home_value_100k ~ income_10k + county_name, data=model_sample)
+calc_vif <- function(mod) {
+  r2 <- summary(mod)$r.squared
+  if (r2 >= 1) Inf else 1/(1-r2)
+}
+vif_table <- data.frame(
+  numerical_predictor=c('Median household income', 'Median home value'),
+  adjusted_for='Other numeric predictor + county',
+  VIF=c(calc_vif(aux_income), calc_vif(aux_home))
+)
+
+# If VIF is high, coefficients can be imprecise; it is not a pass/fail test.
+# Do not report county dummy VIFs as equivalent to the factor's joint VIF.
+model_comparison <- data.frame(
+  specification=c('Base: county + income (full usable sample)',
+                  'Base: county + income (matched sample)',
+                  'Extended: county + income + home value (matched sample)'),
+  n=c(nobs(base_model), nobs(base_same_sample), nobs(extended_model)),
+  R_squared=c(summary(base_model)$r.squared,
+              summary(base_same_sample)$r.squared,
+              summary(extended_model)$r.squared),
+  adj_R_squared=c(summary(base_model)$adj.r.squared,
+                  summary(base_same_sample)$adj.r.squared,
+                  summary(extended_model)$adj.r.squared)
+)
+
+# Coefficient table & 95% conventional confidence intervals, subject to
+# geographic dependence/ACS uncertainty limitations discussed in report.
+coef_table <- as.data.frame(summary(extended_model)$coefficients)
+coef_table$term <- rownames(coef_table)
+rownames(coef_table) <- NULL
+names(coef_table)[1:4] <- c('estimate','std_error','t_statistic','p_value')
+ci <- confint(extended_model)
+coef_table$ci_lower <- ci[coef_table$term,1]
+coef_table$ci_upper <- ci[coef_table$term,2]
+coef_table <- coef_table[,c('term','estimate','std_error','t_statistic','p_value','ci_lower','ci_upper')]
+
+# Diagnostic displays: look for nonlinearity, unequal residual spread,
+# unusual influence, and incorrect normality assumptions.
+residual_data <- data.frame(
+  fitted=fitted(extended_model), residual=resid(extended_model),
+  county_name=model_sample$county_name
+)
+plot_residuals <- ggplot(residual_data, aes(fitted,residual)) +
+  geom_point(alpha=.5) + geom_hline(yintercept=0, linetype='dashed') +
+  geom_smooth(se=FALSE, color='black') +
+  labs(title='Extended model: residuals vs. fitted',
+       x='Fitted tract median rent (USD/month)', y='Residual (USD/month)') + theme_minimal()
+
+plot_qq <- ggplot(data.frame(z=as.numeric(scale(resid(extended_model)))),aes(sample=z)) +
+  stat_qq(alpha=.5) + stat_qq_line() +
+  labs(title='Extended model: residual Q–Q plot') + theme_minimal()
+
+# Publication caveat: rent estimates ending in 3501 may reflect a reported
+# ACS category upper bound; verify with metadata before treating as a maximum.
+upper_value_check <- tracts |>
+  group_by(county_name) |>
+  summarise(rent_equal_3501=sum(rent_3br == 3501, na.rm=TRUE), .groups='drop')
+
+
+# ===== 05_3d_scatter.R =====
+# Interactive 3D display: three observed tract-level ACS estimates.
+# Required package: plotly. Runs inside a rendered Quarto HTML document.
+# x = household income, y = home value, z = three-bedroom rent.
+# Color is county. Home value is ALL owner-occupied homes, not 3BR only.
+# Uses model objects computed earlier in this setup chunk.
+
+plot_3d <- plotly::plot_ly(
+  data=model_sample,
+  x=~median_household_income,
+  y=~median_home_value,
+  z=~rent_3br,
+  color=~county_name,
+  colors='Set2',
+  type='scatter3d', mode='markers',
+  marker=list(size=3, opacity=.65),
+  text=~paste0('County: ', county_name,
+               '<br>Income: $', format(round(median_household_income), big.mark=','),
+               '<br>Home value: $', format(round(median_home_value), big.mark=','),
+               '<br>3BR tract median rent: $', format(round(rent_3br), big.mark=',')),
+  hoverinfo='text'
+) |>
+  plotly::layout(
+    title='Three tract-level ACS estimates (2020–2024)',
+    scene=list(
+      xaxis=list(title='Median household income ($/year)'),
+      yaxis=list(title='Median owner-occupied home value ($)'),
+      zaxis=list(title='3BR median gross rent ($/month)')
+    ),
+    legend=list(title=list(text='County'))
+  )
+
+
+# ===== 06_inference.R =====
+# Exploratory conditional inference: these census-tract estimates are neither
+# independent household observations nor free of sampling/spatial error.
+# The F/t tests below are conventional OLS reference statistics, not
+# definitive design-based inference for the ACS population.
+stopifnot(exists('base_model'), exists('base_model_data'))
+model_no_county <- stats::lm(rent_3br ~ income_10k, data = base_model_data)
+county_f_test <- stats::anova(model_no_county, base_model)
+county_f <- unname(county_f_test$F[2]); county_p <- unname(county_f_test$`Pr(>F)`[2])
+county_df1 <- county_f_test$Df[2]; county_df2 <- county_f_test$Res.Df[2]
+inc_row <- summary(base_model)$coefficients['income_10k',]
+inc_ci <- stats::confint(base_model)['income_10k',]
+base_inference <- data.frame(
+  term = c('County joint contribution (after income)', 'Income per $10,000 (after county)'),
+  test = c('Partial F test','t test'),
+  statistic = c(county_f, unname(inc_row['t value'])),
+  p_value = c(county_p, unname(inc_row['Pr(>|t|)'])),
+  ci_low = c(NA_real_,inc_ci[1]),ci_high = c(NA_real_,inc_ci[2]),
+  stringsAsFactors=FALSE
+)
+base_coefficient_table <- as.data.frame(summary(base_model)$coefficients)
+base_coefficient_table$term <- rownames(base_coefficient_table)
+rownames(base_coefficient_table) <- NULL
+names(base_coefficient_table)[1:4] <- c('estimate','std_error','t_statistic','p_value')
+base_coefficient_table <- base_coefficient_table[, c('term','estimate','std_error','t_statistic','p_value')]
+base_r2 <- summary(base_model)$r.squared
+base_adj_r2 <- summary(base_model)$adj.r.squared
+county_medians <- rent_summary[order(rent_summary$median_rent), c('county_name','n','median_rent')]
+lowest_county <- as.character(county_medians$county_name[1]); highest_county <- as.character(tail(county_medians$county_name, 1))
+inc_estimate <- unname(inc_row['Estimate']); inc_p <- unname(inc_row['Pr(>|t|)'])
+
+
+# ===== 07_rent_buy_scenarios.R =====
+# ILLUSTRATIVE 2027 scenario, not an ACS observation, market quote or forecast.
+# Gross rent benchmark and home price MUST be replaced with sourced 2027 inputs.
+# Compare ending renter investment assets vs homeowner net sale equity while
+# matching each strategy's monthly available housing budget and initial capital.
+scenario_settings <- list(
+  home_price = 475000, down_fraction = 0.10, mortgage_rate = 0.065,
+  mortgage_years = 30, starting_rent_monthly = 3000,
+  purchase_closing_fraction = 0.03, sale_cost_fraction = 0.06,
+  property_tax_year1 = 9000, insurance_year1 = 1800,
+  maintenance_fraction = 0.01, hoa_monthly = 0,
+  pmi_annual_fraction = 0.006,
+  annual_rent_growth = 0.03, annual_cost_growth = 0.03,
+  annual_appreciation = 0.03, annual_investment_return = 0.05
+)
+# Differences in monthly cash outlays are invested by the lower-cost strategy.
+# A negative balance represents additional external funding needed.
+calculate_scenario <- function(a, years = 15) {
+  principal <- a$home_price*(1-a$down_fraction)
+  r <- a$mortgage_rate/12
+  n <- a$mortgage_years*12
+  payment <- if (r==0) principal/n else principal*r/(1-(1+r)^(-n))
+  loan <- principal
+  renter_portfolio <- a$home_price*(a$down_fraction+a$purchase_closing_fraction)
+  monthly_return <- (1+a$annual_investment_return)^(1/12)-1
+  total_rent <- 0; total_owner <- a$home_price*(a$down_fraction+a$purchase_closing_fraction)
+  records <- vector('list',years)
+  for (m in seq_len(12*years)) {
+    yr <- ceiling(m/12)
+    g_rent <- (1+a$annual_rent_growth)^(yr-1)
+    g_own <- (1+a$annual_cost_growth)^(yr-1)
+    rent <- a$starting_rent_monthly*g_rent
+    interest <- loan*r
+    principal_paid <- min(payment-interest,loan)
+    loan <- max(0,loan-principal_paid)
+    pmi <- if (loan > 0.8*a$home_price) loan*a$pmi_annual_fraction/12 else 0
+    cost <- payment+a$property_tax_year1*g_own/12 +
+      a$insurance_year1*g_own/12 +
+      a$home_price*a$maintenance_fraction*g_own/12 +
+      a$hoa_monthly*g_own+pmi
+    total_rent <- total_rent+rent
+    total_owner <- total_owner+cost
+    renter_portfolio <- renter_portfolio*(1+monthly_return)+(cost-rent)
+    if (m%%12==0) {
+      value <- a$home_price*(1+a$annual_appreciation)^yr
+      equity_sale <- value*(1-a$sale_cost_fraction)-loan
+      records[[yr]] <- data.frame(years=yr,
+        horizon_year=2027+yr,
+        cumulative_rent=total_rent,
+        cumulative_owner_cash=total_owner,
+        renter_investments=renter_portfolio,
+        owner_net_sale_equity=equity_sale,
+        buy_advantage=equity_sale-renter_portfolio,
+        mortgage_balance=loan)
+    }
+  }
+  do.call(rbind,records)
+}
+scenario_results <- calculate_scenario(scenario_settings)
+scenario_table <- scenario_results[scenario_results$years %in% c(5,10,15),]
+scenario_table <- scenario_table[,c('years','cumulative_rent','cumulative_owner_cash',
+                                    'renter_investments','owner_net_sale_equity','buy_advantage')]
+scenario_variants <- list(
+  'Lower appreciation / higher rent growth' = c(appreciation=.01,rent_growth=.05),
+  'Baseline illustration' = c(appreciation=.03,rent_growth=.03),
+  'Higher appreciation / lower rent growth' = c(appreciation=.05,rent_growth=.02)
+)
+sensitivity_results <- do.call(rbind,lapply(names(scenario_variants),function(label){
+  args <- scenario_settings
+  args$annual_appreciation <- unname(scenario_variants[[label]]['appreciation'])
+  args$annual_rent_growth <- unname(scenario_variants[[label]]['rent_growth'])
+  x <- calculate_scenario(args)
+  x <- x[x$years %in% c(5,10,15),c('years','buy_advantage')]
+  x$scenario <- label
+  x
+}))
+scenario_chart <- ggplot2::ggplot(sensitivity_results,
+                   ggplot2::aes(years,buy_advantage,color=scenario))+
+  ggplot2::geom_hline(yintercept=0,linetype='dashed',color='gray40')+
+  ggplot2::geom_line(linewidth=1)+ggplot2::geom_point(size=2)+
+  ggplot2::scale_y_continuous(labels=scales::label_dollar())+
+  ggplot2::labs(title='Sensitivity of projected buy-versus-rent advantage',
+     subtitle='Positive = modeled owner net sale equity exceeds modeled renter investments',
+     x='Years after 2027 purchase',y='Advantage ($)',color='Assumption')+
+  ggplot2::theme_minimal()
+
+# Formatting helpers for inline Quarto results
+fmt_dollar <- function(x) ifelse(is.finite(x),
+  paste0(ifelse(x < 0, "-$", "$"),formatC(abs(x),format="f",digits=0,big.mark=",")),"NA")
+pct <- function(x) paste0(round(100*x,1),"%")
+
+```
+
+## Abstract
+
+This project examines housing affordability in Brooklyn, New York, and Essex, Union, and Somerset counties in New Jersey using 2024 American Community Survey (ACS) five-year census-tract estimates. It compares three-bedroom median gross rents and investigates associations with county, median household income, and median owner-occupied home value. Essex had the lowest county median of tract-level rent estimates ($1,962), followed by Union ($2,134.50), Brooklyn ($2,280), and Somerset ($2,500). After adjusting for county, an additional $10,000 in tract median annual household income was associated with approximately $96.85 higher monthly median rent. The baseline model explained approximately 41.4% of observed tract-level rental variation. Adding home value provided only modest explanatory improvement. A separate hypothetical 2027 financial scenario favored renting after five and ten years, but buying after fifteen years under the selected assumptions. These findings illustrate how location, income, and time horizon influence affordability. Because ACS estimates represent geographic areas and financial projections rely on assumptions, neither the regression nor the rent-versus-buy scenario establishes causal effects or predicts outcomes for an individual household.
+
+## Part 1 — Introduction
+
+**Research question 1:** How does the distribution of census-tract median gross rents for three-bedroom occupied rental units differ across Brooklyn, Essex, Union, and Somerset counties?
+
+**Research question 2:** How is tract-level median rent associated with county and median household income, and does median home value add useful explanatory information?
+
+**Applied question:** In hypothetical 2027-to-2042 scenarios, how do rent growth, mortgage costs, taxes, appreciation, and opportunity costs affect renting in Brooklyn versus purchasing in New Jersey?
+
+**Scope of inference:** Each observation is a *census tract estimate*, not an individual lease, home for sale, household, or 2027 market quote. Results do not support causal inference.
+
+## Part 2 — Data
+
+### Source and collection
+
+The data come from the U.S. Census Bureau's [2024 ACS five-year Detailed Tables](https://api.census.gov/data/2024/acs/acs5.html), covering survey years 2020–2024. The publicly available tract-level snapshot is hosted in the [DATA 606 Final Project GitHub folder](https://github.com/yeimiperez14/Data_606/tree/main/Final%20Project). The setup chunk imports [the CSV directly from GitHub](https://github.com/yeimiperez14/Data_606/blob/main/Final%20Project/acs_2024_four_counties_tracts.csv) with `readr::read_csv()`, without local file paths, Census API calls, or private credentials. Rendering requires internet access and the repository file to remain accessible and unchanged. The source CSV is public so other students can inspect and reproduce the computations.
+
+### Variables and design
+
+| Role | Variable | Type / units | ACS field |
+|---|---|---|---|
+| Response | Tract median gross rent, 3-bedroom occupied rentals | Numerical, USD/month | `B25031_005E` |
+| Sampling precision | 90% margin of error for rent | Numerical, USD/month | `B25031_005M` |
+| Explanatory | County | Categorical, 4 counties | State/county FIPS |
+| Explanatory | Tract median household income | Numerical, USD/year | `B19013_001E` |
+| Additional predictor/context | Tract median owner-occupied home value | Numerical, USD | `B25077_001E` |
+
+This is an **observational** analysis of aggregated published survey estimates. Home values describe owner-occupied properties generally and are *not* three-bedroom purchase prices.
+
+### Cleaning, validity and actual sample sizes
+
+The pipeline preserves tract FIPS codes, converts missing/suppressed negative Census codes to `NA`, checks duplicate tract IDs, and uses separate eligibility criteria for descriptive rent statistics, baseline regression, and expanded regression. It also documents exclusion by county.
+
+```{r}
+#| label: data-counts
+knitr::kable(model_sample_counts,caption='Observed tract eligibility by county')
+```
+
+**Counts (computed from data):** `r nrow(tracts)` source tracts; `r nrow(rental_sample)` valid rents; `r nrow(regression_sample)` valid rent and income pairs; `r nrow(model_sample)` complete cases for the expanded model. Results must be recalculated whenever the public snapshot changes.
+
+```{r}
+#| label: missingness
+knitr::kable(missingness,caption='Missingness and county-level data availability')
+```
+
+## Part 3 — Exploratory data analysis
+
+### Rental summary statistics
+
+These are **unweighted distributions of tract median estimates**, not household-weighted market medians.
+
+```{r}
+#| label: rent-summary
+knitr::kable(rent_summary, digits=1, caption='Tract-level median gross rent summaries, USD/month')
+```
+
+Across included tracts, the smallest observed county-level median of tract estimates is **`r lowest_county`**, while the largest is **`r highest_county`**. Differences here describe *observed* geographic estimates, not the costs of available homes or of moving.
+
+```{r}
+#| label: rent-boxplot
+#| fig-width: 9
+#| fig-height: 5
+plot_rent_box
+```
+
+```{r}
+#| label: rent-hist
+#| fig-width: 9
+#| fig-height: 5
+plot_rent_hist
+```
+
+### Income and rent, and estimate uncertainty
+
+```{r}
+#| label: income-plot
+#| fig-width: 9
+#| fig-height: 5
+plot_income_rent
+```
+
+```{r}
+#| label: estimate-uncertainty
+moe_summary <- rental_sample |>
+  dplyr::mutate(relative_moe = rent_3br_moe/rent_3br) |>
+  dplyr::group_by(county_name) |>
+  dplyr::summarise(n_with_moe=sum(is.finite(relative_moe)),
+    median_moe_fraction=if(any(is.finite(relative_moe))) median(relative_moe[is.finite(relative_moe)]) else NA_real_,
+    .groups='drop')
+knitr::kable(moe_summary,digits=3,caption='ACS 90% rent margin of error relative to tract estimate')
+```
+
+The ACS margins of error and unequal availability across counties limit comparisons. A value of exactly $3,501 occurs in some published rent estimates; it is flagged below for metadata verification and **not automatically removed or labeled as a confirmed upper bound**. These observations are retained in the primary analysis pending confirmation of the Census reporting convention. Because the repeated value may affect the reported summaries and regression, a sensitivity analysis excluding these records would provide an additional robustness check; no such sensitivity analysis is claimed here.
+
+```{r}
+#| label: upper-check
+knitr::kable(upper_value_check,caption='Counts of published rent estimates equal to $3,501')
+```
+
+## Part 4 — Association, collinearity and 3D exploration
+
+The baseline model includes county and household income. The expanded model adds median owner-occupied value. Coefficient scaling: income per $10,000 and home value per $100,000. We compare nested models using identical observations.
+
+```{r}
+#| label: predictor-correlation
+knitr::kable(correlation_table,digits=3,caption='Income–home value correlation on complete-case tracts')
+```
+
+```{r}
+#| label: predictor-plot
+#| fig-width: 9
+#| fig-height: 5
+plot_predictor_correlation
+```
+
+```{r}
+#| label: vif
+knitr::kable(vif_table,digits=2,caption='Predictor variance inflation factors, adjusting for county')
+```
+
+A high VIF suggests predictors overlap and individual coefficients may be unstable. VIF is not a causal test; numeric predictor VIFs cannot be compared directly with a multi-df county factor's generalized VIF.
+
+### Interactive three-dimensional scatterplot
+
+This display shows **income (x), home value (y), rent (z)**, with county by color. Hover and rotate in HTML. Each point is a single census tract.
+
+```{r}
+#| label: plot3d
+#| echo: false
+plot_3d
+```
+
+## Part 5 — Statistical inference and regression
+
+### Prespecified exploratory hypotheses
+
+- **Income adjusted for county:** H0: the coefficient of tract income per $10,000 equals zero; HA: it is nonzero.
+- **County adjusted for income:** H0: all county indicator coefficients jointly equal zero; HA: at least one differs from zero.
+
+The next conventional OLS tests assume appropriately modeled independent errors. Those assumptions are questionable for ACS tract estimates with geographical dependence and survey sampling uncertainty. Therefore the p-values and CIs are **exploratory reference statistics, not design-based significance claims**.
+
+```{r}
+#| label: baseline-inference
+inference_display <- base_inference
+inference_display$p_value <- format.pval(inference_display$p_value, digits = 3, eps = 0.001)
+knitr::kable(inference_display, digits = 3,
+             caption = 'Exploratory conditional t and partial F tests')
+```
+
+The adjusted income coefficient in the baseline model is **`r fmt_dollar(inc_estimate)` per $10,000 of annual tract median income**. The corresponding conventional model p-value is **`r format.pval(inc_p, digits = 3, eps = 0.001)`**. The county joint conditional F statistic is **`r signif(county_f,3)`** (df `r county_df1`, `r county_df2`), with p-value **`r format.pval(county_p, digits = 3, eps = 0.001)`**. These tests provide exploratory evidence of tract-level association, not proof of causation or fully survey-adjusted population inference.
+
+```{r}
+#| label: baseline-coefficients
+baseline_display <- base_coefficient_table
+baseline_display$p_value <- format.pval(baseline_display$p_value, digits = 3, eps = 0.001)
+knitr::kable(baseline_display, digits = 3,
+             caption = 'Baseline model: county and income')
+```
+
+### Model fit, additional home value predictor and uncertainty
+
+```{r}
+#| label: model-comparison
+knitr::kable(model_comparison,digits=3,caption='OLS comparison: compare matched-sample specifications')
+```
+
+For the primary county-and-income model, **R-squared = `r round(base_r2,3)`** (adjusted R-squared `r round(base_adj_r2,3)`). This means `r pct(base_r2)` of the *observed variation among tract median rent estimates* is fitted by county and tract median income in this dataset; it does **not** measure the proportion of renters' individual expenses caused by those variables.
+
+```{r}
+#| label: extended-coefficients
+expanded_display <- coef_table
+expanded_display$p_value <- format.pval(expanded_display$p_value, digits = 3, eps = 0.001)
+knitr::kable(expanded_display, digits = 3,
+             caption = 'Exploratory expanded model: coefficients, t statistics, p-values, and 95% conventional CIs')
+```
+
+### Diagnostic plots
+
+```{r}
+#| label: residuals
+#| fig-width: 8
+#| fig-height: 4
+plot_residuals
+```
+
+```{r}
+#| label: qq
+#| fig-width: 8
+#| fig-height: 4
+plot_qq
+```
+
+The residual-versus-fitted plot is intended to reveal systematic curvature, unequal spread, and unusual observations; the Q–Q plot checks departures from a normal-error reference distribution. Patterns or large deviations, if present, would weaken conventional linear-model inference. These graphics should be reviewed for such features rather than treated as proof that model assumptions hold. Additional concerns include potentially correlated neighboring tracts and ACS survey margins of error, neither of which is incorporated into these ordinary least-squares standard errors. Accordingly, the reported coefficients and tests are exploratory associations, not causal effects or fully survey-adjusted population inferences.
+
+## Part 6 — Separate 2027 rent-versus-buy scenario
+
+**Not an ACS estimate or a forecast.** This demonstration assumes a hypothetical $475,000 NJ home, 10% down, 6.5% fixed 30-year mortgage, $3,000/month initial Brooklyn rent, specified taxes/insurance/maintenance and growth assumptions defined transparently in the setup chunk. These are *teaching inputs only*; replace them with sourced contemporary quotes before interpreting a 2027 decision.
+
+The calculations track mortgage amortization, private mortgage insurance while principal exceeds 80% of original purchase price, property tax/insurance/maintenance inflation, purchase and resale expenses, home appreciation, and an alternative renter investment portfolio that starts with funds otherwise spent on the down payment and closing costs. Monthly spending differences are invested or withdrawn at the assumed return. Neither tax deductions nor moving costs are modeled; these and multiple other unmodeled factors can change the outcome.
+
+```{r}
+#| label: scenario-inputs
+knitr::kable(data.frame(assumption=names(scenario_settings),value=unlist(scenario_settings)),caption='Illustrative scenario assumptions; not empirical 2027 estimates')
+```
+
+```{r}
+#| label: scenario-table
+knitr::kable(scenario_table,digits=0,caption='Illustrative five-, ten- and fifteen-year outcomes (USD)')
+```
+
+Interpretation: **buy_advantage** equals projected homeowner net resale equity minus projected renter investment assets under a matched cash-flow accounting convention. Positive favors the hypothetical purchase, negative favors the hypothetical rental strategy. The cumulative cash-flow columns are *not* themselves net wealth.
+
+```{r}
+#| label: scenario-sensitivity
+#| fig-width: 9
+#| fig-height: 5
+scenario_chart
+```
+
+The selected assumptions are not verified mortgage quotes, market rent listings or statistical confidence bounds; variations illustrate sensitivity only. The median home value variable in ACS is not substituted for a suitable three-bedroom 2027 listing price.
+
+## Part 7 — Conclusion
+
+**Research question 1:** The ACS tract estimates show descriptive differences in three-bedroom median gross rent across the counties. Among tracts with usable data, `r lowest_county` has the lowest median of tract estimates and `r highest_county` the highest. Unequal tract sample sizes and survey uncertainty prevent a simple household-level comparison.
+
+**Research question 2:** The fitted baseline model estimates an adjusted income association of `r fmt_dollar(inc_estimate)` per $10,000 of tract median income and fits `r pct(base_r2)` of observed tract-level median-rent variation. The conventional tests and expanded home-value model give exploratory information only; geographic and ACS uncertainty preclude strong population significance or causal claims. Collinearity diagnostics show how much overlapping predictor information may affect coefficient interpretation.
+
+**2027 decision:** The secondary scenario shows how long-run results change with financing, rent growth, appreciation, transaction expenses and alternative investment assumptions. **The available tract-level ACS data cannot establish whether any particular family should buy in New Jersey in 2027.** A decision requires verified current rental choices, specific comparable three-bedroom purchase listings, personal financing terms and relevant nonfinancial considerations.
+
+## References
+
+- U.S. Census Bureau. *2024 American Community Survey 5-Year Detailed Tables*: [API](https://api.census.gov/data/2024/acs/acs5.html), [B25031](https://api.census.gov/data/2024/acs/acs5/groups/B25031.html), [B19013](https://api.census.gov/data/2024/acs/acs5/groups/B19013.html), [B25077](https://api.census.gov/data/2024/acs/acs5/groups/B25077.html).
+- Federal Housing Finance Agency. [House Price Index](https://www.fhfa.gov/data/hpi).
+- Freddie Mac. [Primary Mortgage Market Survey](https://www.freddiemac.com/pmms).
+- New Jersey Department of Community Affairs. [Property Tax Information](https://www.nj.gov/dca/dlgs/resources/Property_Tax_info.shtml).
+- DATA 606 Fall 2026. [Project instructions](https://fall2026.data606.net/assignments/project.html).
+
+## Appendix — Reproduction instructions
+
+This report imports the publicly available ACS 2024 dataset from the [DATA 606 GitHub Final Project folder](https://github.com/yeimiperez14/Data_606/tree/main/Final%20Project). It requires **no Census API key, local CSV, or computer-specific file paths**. To reproduce the analysis, install the R packages `readr`, `dplyr`, `ggplot2`, `knitr`, `scales`, and `plotly`; open `DATA606_Final_Report.qmd` in RStudio and click **Render**, or run `quarto render DATA606_Final_Report.qmd --to html` from a **Terminal**. An internet connection is required to download the CSV from GitHub. For long-term reproducibility, archive the source CSV or replace the `main` URL with a commit-pinned raw URL before final archiving; this report checks for 1,210 rows but does not cryptographically verify file identity. The financial projection uses explicitly stated hypothetical assumptions, not a sourced prediction of 2027 market conditions.
